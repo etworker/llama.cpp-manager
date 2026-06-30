@@ -63,6 +63,14 @@ tr:hover td{background:var(--surface2)}
 .gpu-bar-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--blue));border-radius:4px;transition:width .5s}
 .gpu-bar-text{position:absolute;right:8px;top:50%;transform:translateY(-50%);font-size:11px;color:#fff;font-weight:500}
 
+/* Realtime charts */
+.chart-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:16px}
+.chart-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px}
+.chart-card .chart-title{font-size:12px;color:var(--text2);text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between}
+.chart-card .chart-title .chart-val{font-size:18px;font-weight:600;color:var(--text)}
+.chart-card canvas{width:100%;height:80px;display:block;border-radius:4px}
+@media(max-width:900px){.chart-grid{grid-template-columns:1fr}}
+
 /* Modal */
 .modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;align-items:center;justify-content:center}
 .modal-overlay.show{display:flex}
@@ -269,50 +277,135 @@ async function refreshPage() {
 }
 
 // ---- Dashboard ----
+// ---- Realtime chart history ----
+const MAX_HISTORY = 30;
+const chartHistory = { gpuMem: [], gpuUtil: [], cpuPct: [], ramPct: [] };
+let dashboardInited = false;
+
+function drawChart(canvasId, data, maxVal, color, fillColor) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas || !data.length) return;
+  const ctx = canvas.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+
+  if (data.length < 2) return;
+  const step = W / (MAX_HISTORY - 1);
+  const pad = 2;
+
+  // fill
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  data.forEach((v, i) => {
+    const x = i * step;
+    const y = H - pad - (v / maxVal) * (H - pad * 2);
+    i === 0 ? ctx.lineTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.lineTo((data.length - 1) * step, H);
+  ctx.closePath();
+  ctx.fillStyle = fillColor;
+  ctx.fill();
+
+  // line
+  ctx.beginPath();
+  data.forEach((v, i) => {
+    const x = i * step;
+    const y = H - pad - (v / maxVal) * (H - pad * 2);
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // dot on last point
+  const lastX = (data.length - 1) * step;
+  const lastY = H - pad - (data[data.length - 1] / maxVal) * (H - pad * 2);
+  ctx.beginPath();
+  ctx.arc(lastX, lastY, 3, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
 async function renderDashboard() {
   const [info, health] = await Promise.all([api('/system/info'), api('/system/health')]);
-  const p = document.getElementById('page-dashboard');
   const gpu = info.gpus[0];
-  p.innerHTML = `
-    <h2 style="margin-bottom:20px">System Status</h2>
-    <div class="card">
-      <div class="stat-grid">
-        <div class="stat-card">
-          <div class="label">GPU</div>
-          <div class="value">${gpu ? gpu.name : 'N/A'}</div>
-          <div class="sub">${gpu ? fmtMB(gpu.total_memory_mb) + ' Total' : ''}</div>
+
+  // push to history
+  if (gpu) {
+    chartHistory.gpuMem.push(gpu.used_memory_mb);
+    chartHistory.gpuUtil.push(gpu.utilization_pct || 0);
+  }
+  chartHistory.cpuPct.push(info.cpu_percent);
+  chartHistory.ramPct.push(info.total_ram_mb > 0 ? (info.used_ram_mb / info.total_ram_mb * 100) : 0);
+  // trim
+  Object.values(chartHistory).forEach(a => { if (a.length > MAX_HISTORY) a.shift(); });
+
+  const p = document.getElementById('page-dashboard');
+
+  if (!dashboardInited) {
+    // first render — build DOM
+    dashboardInited = true;
+    p.innerHTML = `
+      <h2 style="margin-bottom:20px">System Status</h2>
+      <div class="chart-grid">
+        <div class="chart-card">
+          <div class="chart-title">GPU Memory <span class="chart-val" id="cv-gpumem">-</span></div>
+          <canvas id="chart-gpumem"></canvas>
         </div>
-        <div class="stat-card">
-          <div class="label">GPU Memory</div>
-          <div class="value">${gpu ? fmtMB(gpu.used_memory_mb) : '-'}</div>
-          <div class="sub">${gpu ? fmtPct(gpu.utilization_pct) + ' util' : ''}</div>
+        <div class="chart-card">
+          <div class="chart-title">GPU Utilization <span class="chart-val" id="cv-gpuutil">-</span></div>
+          <canvas id="chart-gpuutil"></canvas>
         </div>
-        <div class="stat-card">
-          <div class="label">RAM</div>
-          <div class="value">${fmtMB(info.used_ram_mb)}</div>
-          <div class="sub">of ${fmtMB(info.total_ram_mb)}</div>
+        <div class="chart-card">
+          <div class="chart-title">CPU Usage <span class="chart-val" id="cv-cpu">-</span></div>
+          <canvas id="chart-cpu"></canvas>
         </div>
-        <div class="stat-card">
-          <div class="label">CPU</div>
-          <div class="value">${info.cpu_count} cores</div>
-          <div class="sub">${fmtPct(info.cpu_percent)} usage</div>
+        <div class="chart-card">
+          <div class="chart-title">RAM Usage <span class="chart-val" id="cv-ram">-</span></div>
+          <canvas id="chart-ram"></canvas>
         </div>
-        <div class="stat-card">
-          <div class="label">Running</div>
-          <div class="value" style="color:var(--green)">${health.instances_running}</div>
-          <div class="sub">of ${health.instances_total} instances</div>
+        <div class="chart-card">
+          <div class="chart-title">GPU Memory Bar</div>
+          <div class="gpu-bar" style="margin-top:8px"><div class="gpu-bar-fill" id="gpu-bar-fill"></div><div class="gpu-bar-text" id="gpu-bar-text">-</div></div>
         </div>
-        <div class="stat-card">
-          <div class="label">GPU Free</div>
-          <div class="value" style="color:var(--green)">${gpu ? fmtMB(gpu.free_memory_mb) : '-'}</div>
-          <div class="sub">available</div>
+        <div class="chart-card">
+          <div class="chart-title">Instances <span class="chart-val" id="cv-inst">-</span></div>
+          <div style="margin-top:12px;text-align:center">
+            <div style="font-size:36px;font-weight:700;color:var(--green)" id="cv-inst-running">0</div>
+            <div style="font-size:12px;color:var(--text2);margin-top:4px">running of <span id="cv-inst-total">0</span></div>
+          </div>
         </div>
       </div>
-    </div>
-    ${gpu ? `<div class="card"><div class="card-header"><h2>GPU Memory</h2></div>
-      <div class="gpu-bar"><div class="gpu-bar-fill" style="width:${(gpu.used_memory_mb/gpu.total_memory_mb*100).toFixed(1)}%"></div><div class="gpu-bar-text">${fmtMB(gpu.used_memory_mb)} / ${fmtMB(gpu.total_memory_mb)}</div></div>
-    </div>` : ''}
-  `;
+    `;
+  }
+
+  // update values
+  const gpuMemPct = gpu ? (gpu.used_memory_mb / gpu.total_memory_mb * 100) : 0;
+  document.getElementById('cv-gpumem').textContent = gpu ? `${fmtMB(gpu.used_memory_mb)} / ${fmtMB(gpu.total_memory_mb)}` : 'N/A';
+  document.getElementById('cv-gpuutil').textContent = gpu ? fmtPct(gpu.utilization_pct) : 'N/A';
+  document.getElementById('cv-cpu').textContent = `${fmtPct(info.cpu_percent)} (${info.cpu_count} cores)`;
+  document.getElementById('cv-ram').textContent = `${fmtMB(info.used_ram_mb)} / ${fmtMB(info.total_ram_mb)}`;
+  document.getElementById('cv-inst-running').textContent = health.instances_running;
+  document.getElementById('cv-inst-total').textContent = health.instances_total;
+  document.getElementById('cv-inst').textContent = `${health.instances_running}/${health.instances_total}`;
+
+  // update GPU bar
+  if (gpu) {
+    document.getElementById('gpu-bar-fill').style.width = gpuMemPct.toFixed(1) + '%';
+    document.getElementById('gpu-bar-text').textContent = `${fmtMB(gpu.used_memory_mb)} / ${fmtMB(gpu.total_memory_mb)}`;
+  }
+
+  // draw charts
+  const gpuTotal = gpu ? gpu.total_memory_mb : 1;
+  drawChart('chart-gpumem', chartHistory.gpuMem, gpuTotal, '#6c5ce7', 'rgba(108,92,231,0.15)');
+  drawChart('chart-gpuutil', chartHistory.gpuUtil, 100, '#74b9ff', 'rgba(116,185,255,0.15)');
+  drawChart('chart-cpu', chartHistory.cpuPct, 100, '#fdcb6e', 'rgba(253,203,110,0.15)');
+  drawChart('chart-ram', chartHistory.ramPct, 100, '#00b894', 'rgba(0,184,148,0.15)');
 }
 
 // ---- Models ----
@@ -600,10 +693,16 @@ async function saveConfig() {
 // ---- Init ----
 renderDashboard();
 
-// Auto-refresh every 5s on dashboard/instances
+// Auto-refresh every 2s for realtime feel
 setInterval(() => {
-  if (currentPage === 'dashboard' || currentPage === 'instances') refreshPage();
-}, 5000);
+  if (currentPage === 'dashboard') renderDashboard();
+  else if (currentPage === 'instances') renderInstances();
+}, 2000);
+
+// Redraw charts on resize
+window.addEventListener('resize', () => {
+  if (currentPage === 'dashboard') renderDashboard();
+});
 </script>
 </body>
 </html>

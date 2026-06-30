@@ -22,7 +22,7 @@ A lightweight HTTP API tool for managing multiple [llama.cpp](https://github.com
 ### Install
 
 ```bash
-git clone https://github.com/yourname/llama.cpp-manager.git
+git clone https://github.com/etworker/llama.cpp-manager.git
 cd llama.cpp-manager
 pip install -r requirements.txt
 ```

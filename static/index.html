@@ -113,6 +113,10 @@ tr:hover td{background:var(--surface2)}
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
       <span>Models</span>
     </div>
+    <div class="nav-item" data-page="download">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1"/><polyline points="8 8 12 4 16 8"/><line x1="12" y1="4" x2="12" y2="16"/></svg>
+      <span>Download</span>
+    </div>
     <div class="nav-item" data-page="instances">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1"/><circle cx="6" cy="18" r="1"/></svg>
       <span>Instances</span>
@@ -133,6 +137,7 @@ tr:hover td{background:var(--surface2)}
 
   <div class="main" id="page-dashboard"></div>
   <div class="main" id="page-models" style="display:none"></div>
+  <div class="main" id="page-download" style="display:none"></div>
   <div class="main" id="page-instances" style="display:none"></div>
   <div class="main" id="page-presets" style="display:none"></div>
   <div class="main" id="page-config" style="display:none"></div>
@@ -270,6 +275,7 @@ async function refreshPage() {
   try {
     if (currentPage === 'dashboard') await renderDashboard();
     else if (currentPage === 'models') await renderModels();
+    else if (currentPage === 'download') await renderDownload();
     else if (currentPage === 'instances') await renderInstances();
     else if (currentPage === 'presets') await renderPresets();
     else if (currentPage === 'config') await renderConfig();
@@ -332,8 +338,9 @@ function drawChart(canvasId, data, maxVal, color, fillColor) {
 }
 
 async function renderDashboard() {
-  const [info, health] = await Promise.all([api('/system/info'), api('/system/health')]);
+  const [info, health, instData] = await Promise.all([api('/system/info'), api('/system/health'), api('/instances')]);
   const gpu = info.gpus[0];
+  const instances = instData.instances || [];
 
   // push to history
   if (gpu) {
@@ -342,13 +349,27 @@ async function renderDashboard() {
   }
   chartHistory.cpuPct.push(info.cpu_percent);
   chartHistory.ramPct.push(info.total_ram_mb > 0 ? (info.used_ram_mb / info.total_ram_mb * 100) : 0);
-  // trim
   Object.values(chartHistory).forEach(a => { if (a.length > MAX_HISTORY) a.shift(); });
 
   const p = document.getElementById('page-dashboard');
 
+  // running instances table
+  const instRows = instances.map(inst => `
+    <tr>
+      <td><span class="badge badge-${inst.status}">${inst.status}</span></td>
+      <td style="font-weight:500">${inst.model}</td>
+      <td>${inst.port}</td>
+      <td>${inst.pid || '-'}</td>
+      <td>${inst.ram_usage_mb ? fmtMB(inst.ram_usage_mb) : '-'}</td>
+      <td>${ago(inst.started_at)}</td>
+      <td>
+        <button class="btn-ghost btn-sm" onclick="showLog('${inst.id}')">Logs</button>
+        <button class="btn-danger btn-sm" onclick="stopInstance('${inst.id}')">Stop</button>
+      </td>
+    </tr>
+  `).join('');
+
   if (!dashboardInited) {
-    // first render — build DOM
     dashboardInited = true;
     p.innerHTML = `
       <h2 style="margin-bottom:20px">System Status</h2>
@@ -381,6 +402,10 @@ async function renderDashboard() {
           </div>
         </div>
       </div>
+      <div class="card" id="dash-inst-card">
+        <div class="card-header"><h2>Running Models</h2></div>
+        <div id="dash-inst-body"></div>
+      </div>
     `;
   }
 
@@ -394,10 +419,20 @@ async function renderDashboard() {
   document.getElementById('cv-inst-total').textContent = health.instances_total;
   document.getElementById('cv-inst').textContent = `${health.instances_running}/${health.instances_total}`;
 
-  // update GPU bar
   if (gpu) {
     document.getElementById('gpu-bar-fill').style.width = gpuMemPct.toFixed(1) + '%';
     document.getElementById('gpu-bar-text').textContent = `${fmtMB(gpu.used_memory_mb)} / ${fmtMB(gpu.total_memory_mb)}`;
+  }
+
+  // update running models
+  const instBody = document.getElementById('dash-inst-body');
+  if (instances.length === 0) {
+    instBody.innerHTML = '<div style="text-align:center;color:var(--text2);padding:24px">No running models</div>';
+  } else {
+    instBody.innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>Status</th><th>Model</th><th>Port</th><th>PID</th><th>RAM</th><th>Uptime</th><th>Actions</th></tr></thead>
+      <tbody>${instRows}</tbody>
+    </table></div>`;
   }
 
   // draw charts
@@ -467,6 +502,86 @@ async function doDownload() {
     await api('/models/download', { method: 'POST', body: JSON.stringify(body) });
     toast('Download started');
     closeModal('modal-download');
+  } catch (e) { toast(e.message, false); }
+}
+
+// ---- Download Page ----
+let dlPollTimer = null;
+
+async function renderDownload() {
+  const tasks = await api('/models/download/status');
+  const p = document.getElementById('page-download');
+  const entries = Object.values(tasks);
+
+  p.innerHTML = `
+    <div class="card-header"><h2>Download Model</h2></div>
+    <div class="card">
+      <div class="form-group">
+        <label>Source</label>
+        <select id="dl-page-source" onchange="onDlPageSourceChange()">
+          <option value="hf">HuggingFace</option>
+          <option value="hf_mirror">HF Mirror (国内加速)</option>
+          <option value="ms">ModelScope (国内)</option>
+          <option value="url">Direct URL</option>
+        </select>
+      </div>
+      <div class="form-group" id="dl-page-repo-group">
+        <label>Repository (格式: user/repo)</label>
+        <input id="dl-page-repo" placeholder="例: Qwen/Qwen3-8B-GGUF">
+      </div>
+      <div class="form-group" id="dl-page-file-group">
+        <label>文件名 (可选，自动检测)</label>
+        <input id="dl-page-file" placeholder="例: qwen3-8b-q4_k_m.gguf">
+      </div>
+      <div class="form-group" id="dl-page-url-group" style="display:none">
+        <label>下载地址</label>
+        <input id="dl-page-url" placeholder="https://...">
+      </div>
+      <div class="form-group">
+        <label>保存文件名 (可选)</label>
+        <input id="dl-page-save" placeholder="model.gguf">
+      </div>
+      <button class="btn-primary" onclick="doDlPageDownload()">Start Download</button>
+    </div>
+    <div class="card">
+      <div class="card-header"><h2>Download Tasks</h2></div>
+      ${entries.length === 0 ? '<div style="text-align:center;color:var(--text2);padding:24px">No download tasks</div>' : ''}
+      ${entries.map(t => `
+        <div style="padding:12px 0;border-bottom:1px solid var(--border)">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <div>
+              <span style="font-weight:500">${t.repo || t.filename || t.save_path || t.task_id}</span>
+              <span class="badge badge-${t.status === 'completed' ? 'running' : t.status === 'failed' ? 'error' : 'starting'}" style="margin-left:8px">${t.status}</span>
+            </div>
+            <span style="font-size:12px;color:var(--text2)">${t.progress_pct.toFixed(1)}%</span>
+          </div>
+          <div class="progress"><div class="progress-bar" style="width:${t.progress_pct}%"></div></div>
+          ${t.error ? `<div style="color:var(--red);font-size:12px;margin-top:4px">${t.error}</div>` : ''}
+          ${t.save_path ? `<div style="font-size:11px;color:var(--text2);margin-top:4px">${t.save_path}</div>` : ''}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function onDlPageSourceChange() {
+  const s = document.getElementById('dl-page-source').value;
+  document.getElementById('dl-page-repo-group').style.display = s === 'url' ? 'none' : '';
+  document.getElementById('dl-page-url-group').style.display = s === 'url' ? '' : 'none';
+}
+
+async function doDlPageDownload() {
+  const body = {
+    source: document.getElementById('dl-page-source').value,
+    repo: document.getElementById('dl-page-repo').value || null,
+    filename: document.getElementById('dl-page-file').value || null,
+    url: document.getElementById('dl-page-url').value || null,
+    save_name: document.getElementById('dl-page-save').value || null,
+  };
+  try {
+    await api('/models/download', { method: 'POST', body: JSON.stringify(body) });
+    toast('Download started');
+    renderDownload();
   } catch (e) { toast(e.message, false); }
 }
 
